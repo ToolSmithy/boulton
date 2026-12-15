@@ -12,7 +12,8 @@
    reads everyone else's files and applies what is new. When two people
    changed the same row, the later change wins, everywhere.            */
 import { Drive, DriveError } from "./drive.ts";
-import { getActor, keyFor, publish, rawDb, setActor, wipe } from "./engine.ts";
+import { busy, getActor, keyFor, localFetch, publish, rawDb, setActor, wipe } from "./engine.ts";
+import * as mail from "./mailbox.ts";
 
 const env = import.meta.env as Record<string, string | undefined>;
 const API = "https://www.googleapis.com/drive/v3";
@@ -39,9 +40,16 @@ const ORDER = Object.keys(TABLES);
 
 type Row = Record<string, unknown>;
 type Entry = { s: string; t: string; o: "I" | "U" | "D"; k: Row; r: Row | null };
-type Manifest = { v: 1; app: "boulton"; ws: string; name: string; owner: string; slots: Record<string, number>; data: string; changes: string[] };
+/* `open` = the team's files are shared as "anyone with the link can view": a teammate's Boulton reads them
+   with no choosing of files, and only has to be given the ONE file it writes (its own changes file). */
+type Manifest = { v: 1; app: "boulton"; ws: string; name: string; owner: string; slots: Record<string, number>; data: string; changes: string[]; open?: boolean; folder?: string };
 type ChangesFile = { v: 1; people: Row[]; entries: Entry[] };
-type Team = { folder: string; manifest: string; data: string; changes: string[]; me: number; seen: Record<string, number>; versions: Record<string, string>; dirty: boolean };
+type Team = { folder: string; manifest: string; data: string; changes: string[]; me: number; seen: Record<string, number>; versions: Record<string, string>; dirty: boolean; open?: boolean; /** the mailbox knows who is on this team */ mailed?: boolean };
+/** What a person's own changes file is called, so it means something in Google's window. */
+const passName = (team: string, email: string) => `Boulton pass - ${team} (${email}).json`;
+const passNotes = (manifest: string) => ({ boulton: "pass", team: manifest });
+/** Share a team's folder and files as "anyone with the link can view". */
+async function linkShare(ids: string[]): Promise<void> { for (const id of ids) if (id) await drive.shareByLink(id); }
 type Tx = { query<T = Row>(sql: string, params?: unknown[]): Promise<{ rows: T[] }>; exec(sql: string): Promise<unknown> };
 
 export const drive = new Drive({
@@ -55,11 +63,25 @@ const clockKey = keyFor("boulton:drive:clock");
 const teams = (): Record<string, Team> => { try { return JSON.parse(localStorage.getItem(teamsKey) ?? "{}"); } catch { return {}; } };
 const keep = (all: Record<string, Team>) => localStorage.setItem(teamsKey, JSON.stringify(all));
 export const sharedTeam = (ws: string): Team | undefined => teams()[ws];
+/** This browser's notes about its teams can outlive the data itself (storage emptied, or rebuilt after a bad start).
+ *  A team whose data is not here is forgotten, so it can be fetched again. Answers the teams really held. */
+async function held(): Promise<Record<string, Team>> {
+  const all = teams(), ids = Object.keys(all);
+  if (!ids.length) return all;
+  const pg = await rawDb();
+  const here = new Set((await pg.query<{ id: string }>("select id from workspaces where id = any($1)", [ids])).rows.map((r) => r.id));
+  const gone = ids.filter((id) => !here.has(id));
+  if (!gone.length) return all;
+  for (const id of gone) delete all[id];
+  keep(all);
+  await pg.query("delete from _sync_mine where ws = any($1)", [gone]).catch(() => {});
+  return all;
+}
 
 let clock = Number(localStorage.getItem(clockKey) ?? 0);
 /** A stamp later than every stamp this browser has made or seen. */
 function stampAt(ms: number, slot: number): string {
-  clock = Math.max(ms * 1000, clock + 1);
+  clock = Math.max(ms * 1000, clock + 1, Number(localStorage.getItem(clockKey) ?? 0) + 1); // another tab may have stamped since
   localStorage.setItem(clockKey, String(clock));
   return String(clock).padStart(17, "0") + slot;
 }
@@ -78,7 +100,24 @@ export function connected(): boolean {
 export async function connect(): Promise<void> {
   if (connected()) return;
   await drive.connect();
-  sessionStorage.setItem(TOKEN, JSON.stringify({ token: drive.token, until: Date.now() + 50 * 60_000 }));
+  const pass = { token: drive.token, until: Date.now() + 50 * 60_000 };
+  sessionStorage.setItem(TOKEN, JSON.stringify(pass));
+  tabs?.postMessage({ t: "pass", pass });
+}
+// One Google Drive pass serves every tab of this browser: a new tab asks the others for theirs.
+const tabs = "BroadcastChannel" in window ? new BroadcastChannel(keyFor("boulton:drive:pass")) : null;
+if (tabs) {
+  tabs.onmessage = (e: MessageEvent<{ t: string; pass?: { token: string; until: number } }>) => {
+    if (e.data.t === "pass?" && connected()) tabs.postMessage({ t: "pass", pass: JSON.parse(sessionStorage.getItem(TOKEN) ?? "null") });
+    else if (e.data.t === "pass" && e.data.pass && e.data.pass.until > Date.now()) {
+      let mine: { until: number } | null = null;
+      try { mine = JSON.parse(sessionStorage.getItem(TOKEN) ?? "null"); } catch { /* none */ }
+      if (mine && mine.until >= e.data.pass.until) return;
+      sessionStorage.setItem(TOKEN, JSON.stringify(e.data.pass)); drive.token = e.data.pass.token;
+      changed();
+    }
+  };
+  if (!connected()) tabs.postMessage({ t: "pass?" });
 }
 function lost(e: unknown) {
   if (e instanceof DriveError && e.status === 401) { drive.token = ""; sessionStorage.removeItem(TOKEN); }
@@ -236,7 +275,8 @@ function tell(ws: string, boards: Iterable<string>) {
 }
 
 // ---------- the owner: save a team to Drive, add people ----------
-export async function shareTeam(ws: string): Promise<void> {
+export function shareTeam(ws: string): Promise<void> { return busy(() => shareTeam_(ws)); }
+async function shareTeam_(ws: string): Promise<void> {
   await prepared(); await connect();
   const pg = await rawDb();
   const name = (await pg.query<{ name: string }>("select name from workspaces where id = $1", [ws])).rows[0]?.name;
@@ -256,10 +296,11 @@ export async function shareTeam(ws: string): Promise<void> {
   const data = await drive.create("data.json", folder, { v: 1, made: new Date().toISOString(), ...snap });
   const changes = await Promise.all([...Array(SLOTS).keys()].map((i) =>
     drive.create(`changes-${i + 1}.json`, folder, { v: 1, people: [], entries: [] } satisfies ChangesFile)));
-  const manifest: Manifest = { v: 1, app: "boulton", ws, name, owner: who, slots: { [who]: 0 }, data, changes };
+  const manifest: Manifest = { v: 1, app: "boulton", ws, name, owner: who, slots: { [who]: 0 }, data, changes, open: true, folder };
   const mid = await drive.create("team.json", folder, manifest);
+  await linkShare([folder, mid, data, ...changes]);
   const all = teams();
-  all[ws] = { folder, manifest: mid, data, changes, me: 0, seen: {}, versions: {}, dirty: false };
+  all[ws] = { folder, manifest: mid, data, changes, me: 0, seen: {}, versions: {}, dirty: false, open: true };
   keep(all);
 }
 
@@ -294,46 +335,161 @@ export async function addPerson(ws: string, email: string): Promise<string> {
     const taken = new Set(Object.values(m.slots));
     const free = [...Array(SLOTS).keys()].find((n) => !taken.has(n));
     if (free === undefined) throw new Error(`A team on Drive holds up to ${SLOTS} people for now.`);
-    await drive.share(team.folder, e, "writer");
+    // Google itself emails them the link, with its own "shared with you" note
+    await drive.share(team.folder, e, "writer", `${m.name} is on Boulton. Open this link to join: ${linkFor(team)}`);
     m.slots[e] = free;
     await drive.write(team.manifest, m);
+    await drive.label(team.changes[free], passName(m.name, e), passNotes(team.manifest));
   }
-  return linkFor(team, m.name);
+  // a place on the team itself, if they have none yet (409 = already on it), and word to the mailbox so they need no link
+  await localFetch(`/api/workspaces/${ws}/invites`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ email: e, role: "member" }) }).catch(() => {});
+  if (mail.hasPass()) await mail.add(team.manifest, m.name, [e]).catch((x) => console.warn("mailbox: add", x));
+  return linkFor(team);
 }
-function linkFor(team: Team, name: string): string {
-  const pack = btoa(JSON.stringify({ n: name, m: team.manifest, d: team.data, c: team.changes })).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-  return `${location.origin}/join#${pack}`;
+/** Can people added now join with no link (is the mailbox within reach)? */
+export const mailOn = () => mail.hasPass();
+
+/** The owner's Boulton, now and then: tell the mailbox who is on the team, and take up the files that people who joined made for themselves. */
+const mailTried = new Map<string, number>();
+async function mailRound(ws: string, team: Team): Promise<void> {
+  if (team.me !== 0 || !team.open) return;
+  if (Date.now() - (mailTried.get(ws) ?? 0) < 30_000) return;
+  mailTried.set(ws, Date.now());
+  if (!team.mailed && mail.hasPass()) {
+    const m = await drive.read<Manifest>(team.manifest);
+    const others = Object.keys(m.slots).filter((e) => m.slots[e] !== 0);
+    if (others.length) await mail.add(team.manifest, m.name, others);
+    team.mailed = true;
+  }
+  const told = (await mail.files(team.manifest)).filter((p) => !team.changes.includes(p.file));
+  if (!told.length) return;
+  const m = await drive.read<Manifest>(team.manifest);
+  let moved = false;
+  for (const p of told) {
+    const slot = m.slots[p.email];
+    if (!slot || m.changes[slot] === p.file) continue; // not on the team (or the keeper): nothing of theirs is read
+    try { await drive.open(`files/${p.file}?fields=id`); } catch { continue; } // not readable yet
+    m.changes[slot] = p.file; moved = true;
+  }
+  if (moved) await drive.write(team.manifest, m);
+  follow(team, m);
+}
+/** Take up the team's list of files as its keeper last wrote it (people's own files replace the ones made for them). */
+function follow(team: Team, m: Manifest): void {
+  m.changes.forEach((id, slot) => {
+    if (slot === team.me || team.changes[slot] === id) return;
+    team.changes[slot] = id; delete team.seen[slot];
+  });
+}
+/** This person's own file for a team, in their own Drive: made by their Boulton (so no choosing), readable by link, and made known to the team's keeper through the mailbox. Null when that cannot be done: then the file made for them is chosen in Google's window instead. */
+async function ownFile(manifest: string, name: string): Promise<string | null> {
+  if (!mail.hasPass()) return null;
+  try {
+    const q = `properties has { key='boulton' and value='mine' } and properties has { key='team' and value='${manifest}' } and trashed = false`;
+    const had = await drive.call<{ files: { id: string }[] }>(`${API}/files?q=${encodeURIComponent(q)}&fields=files(id)&pageSize=1`);
+    let id = had.files[0]?.id;
+    if (!id) {
+      const folder = await drive.folder("Boulton", await drive.folder("Tool Smithy"));
+      id = await drive.create(`My changes - ${name}.json`, folder, { v: 1, people: [], entries: [] } satisfies ChangesFile);
+      await drive.label(id, `My changes - ${name}.json`, { boulton: "mine", team: manifest });
+    }
+    await drive.shareByLink(id);
+    await mail.file(manifest, id);
+    return id;
+  } catch (e) { console.warn("sync: no file of my own for this team", e); return null; }
+}
+/** Teams the mailbox says this person was added to and this browser does not hold yet. */
+export async function invitedTeams(): Promise<{ name: string; owner: string; link: TeamLink }[]> {
+  await mail.settled();
+  if (!mail.hasPass()) return [];
+  const here = new Set(Object.values(teams()).map((t) => t.manifest));
+  return (await mail.mine()).filter((t) => !here.has(t.team)).map((t) => ({ name: t.name, owner: t.owner, link: { m: t.team } }));
+}
+const linkFor = (team: Team): string => `${location.origin}/join#2.${team.manifest}`;
+/** The link that lets an added person join this team (null until the team is saved to Drive). */
+export const teamLink = (ws: string): string | null => { const t = teams()[ws]; return t ? linkFor(t) : null; };
+/** One link for several teams. */
+export const linkForTeams = (ids: string[]): string => `${location.origin}/join#2.${ids.map((ws) => teams()[ws]?.manifest).filter(Boolean).join(".")}`;
+
+/** The owner's Boulton, once per team: share the files by link, and give each person's file a name and a note. Teams saved before this was built get it here. */
+const openTried = new Map<string, number>();
+async function openUp(ws: string, team: Team): Promise<void> {
+  if (team.open || team.me !== 0) return;
+  if (Date.now() - (openTried.get(ws) ?? 0) < 10 * 60_000) return;
+  openTried.set(ws, Date.now());
+  const m = await drive.read<Manifest>(team.manifest);
+  if (!m.open) {
+    await linkShare([team.folder, team.manifest, team.data, ...team.changes]);
+    for (const [email, slot] of Object.entries(m.slots)) {
+      if (slot !== 0) await drive.label(team.changes[slot], passName(m.name, email), passNotes(team.manifest));
+    }
+    m.open = true; if (team.folder) m.folder = team.folder;
+    await drive.write(team.manifest, m);
+  }
+  team.open = true;
 }
 export async function peopleOn(ws: string): Promise<{ email: string; owner: boolean }[]> {
   const team = teams()[ws];
   if (!team || !connected()) return [];
-  const m = await drive.read<Manifest>(team.manifest);
+  const m = await drive.any<Manifest>(team.manifest);
   return Object.keys(m.slots).map((email) => ({ email, owner: m.slots[email] === 0 }));
 }
 
 // ---------- a teammate: join from the link ----------
-export type TeamLink = { n: string; m: string; d: string; c: string[] };
+export type TeamLink = { n?: string; m: string; d?: string; c?: string[] };
 /** The teams a link carries: one, or several packed together as {t: [...]}. */
+const JOIN = "boulton:join";
+/** The team link this visit arrived with. Signing in first can drop it from the address, so it is kept for this tab. */
+export function arrivedLink(): TeamLink[] | null {
+  const now = location.pathname === "/join" ? readLink(location.hash) : null;
+  if (now) { sessionStorage.setItem(JOIN, location.hash); return now; }
+  const kept = sessionStorage.getItem(JOIN);
+  return kept ? readLink(kept) : null;
+}
+export const forgetLink = () => sessionStorage.removeItem(JOIN);
 export function readLink(hash: string): TeamLink[] | null {
   try {
-    const s = hash.replace(/^#/, "").replace(/-/g, "+").replace(/_/g, "/");
+    // phones and message apps add their own touches: encoded characters, spaces, line breaks, a missing tail
+    let raw = hash.replace(/^#/, "");
+    try { raw = decodeURIComponent(raw); } catch { /* as it came */ }
+    // the short kind: "2." then one id per team
+    const short = raw.replace(/\s/g, "").match(/^2((?:\.[A-Za-z0-9_-]{20,})+)/);
+    if (short) return short[1].split(".").filter(Boolean).map((m) => ({ m }));
+    let s = raw.replace(/[^A-Za-z0-9+/_-]/g, "").replace(/-/g, "+").replace(/_/g, "/");
+    while (s.length % 4) s += "=";
     const j = JSON.parse(decodeURIComponent(escape(atob(s)))) as TeamLink | { t: TeamLink[] };
     const all = "t" in j ? j.t : [j];
-    return all.length && all.every((x) => x.m && x.d && Array.isArray(x.c)) ? all : null;
+    return all.length && all.every((x) => x.m) ? all : null;
   } catch { return null; }
 }
 /** Join every team of a link, asking Google's file window ONCE for all of them. */
-export async function joinTeams(links: TeamLink[]): Promise<void> {
+export function joinTeams(links: TeamLink[]): Promise<void> { return busy(() => joinTeams_(links)); }
+async function joinTeams_(links: TeamLink[]): Promise<void> {
   await prepared(); await connect();
+  const who = (await drive.me()).user.emailAddress.toLowerCase();
   const need: string[] = [];
   for (const l of links) {
-    try { await drive.read<Manifest>(l.m); } catch { need.push(l.m, l.d, ...l.c); }
+    const m = await drive.any<Manifest>(l.m).catch(() => null);
+    if (m?.open) {
+      const slot = m.slots[who];
+      if (slot === undefined) throw new Error(`${who} has not been added to ${m.name} yet. Ask ${m.owner} to add that address.`);
+      // the one file this person writes: their own, or failing that the one made for them (which has to be chosen)
+      if (!(await drive.mine(m.changes[slot])) && !(await ownFile(l.m, m.name))) need.push(m.changes[slot]);
+    } else if (!m) {
+      // a team saved the older way: every file has to be chosen
+      if (!l.d || !l.c) throw new Error("This team is not ready to be joined by link yet. Ask the person who keeps it to open Boulton once, then try again.");
+      need.push(l.m, l.d, ...l.c);
+    }
   }
   if (need.length) {
     const got = await drive.pick(need);
-    if (got.length < need.length) throw new Error(`Please tick all ${need.length} files in Google's window, so Boulton may open them.`);
+    if (got.length < need.length) throw new Error(need.length > 1 ? `Please select all ${need.length} files in Google's window, so Boulton can save your changes.` : "Please select the file in Google's window, so Boulton can save your changes.");
   }
   for (const l of links) await joinTeam(l);
+}
+/** The names of the teams a link is for (read without signing in, when the team is shared by link). */
+export async function linkNames(links: TeamLink[]): Promise<string[]> {
+  return Promise.all(links.map(async (l) => l.n ?? (await drive.any<Manifest>(l.m).then((m) => m.name).catch(() => ""))));
 }
 /** Throw away this browser's copy of everything and begin again from Google Drive. Changes not yet shared are sent first when Drive is connected. */
 export async function startOver(): Promise<void> {
@@ -342,17 +498,25 @@ export async function startOver(): Promise<void> {
   await wipe();
 }
 /** Teams already saved to Google Drive that this browser does not hold yet: the person's own, and any they joined before. */
-export async function findTeams(): Promise<{ name: string; link: { m: string; d: string; c: string[] } }[]> {
+export function findTeams(): Promise<{ name: string; link: TeamLink }[]> { return busy(() => findTeams_()); }
+async function findTeams_(): Promise<{ name: string; link: TeamLink }[]> {
   await prepared(); await connect();
-  const q = encodeURIComponent("name = 'team.json' and trashed = false");
-  const r = await drive.call<{ files: { id: string }[] }>(`${API}/files?q=${q}&fields=files(id)&orderBy=modifiedTime desc&pageSize=100`);
-  const have = teams(), seen = new Set<string>(), out: { name: string; link: { m: string; d: string; c: string[] } }[] = [];
-  for (const f of r.files) {
+  const list = (q: string, fields: string) => drive.call<{ files: { id: string; properties?: Record<string, string> }[] }>(
+    `${API}/files?q=${encodeURIComponent(q)}&fields=files(${fields})&orderBy=modifiedTime desc&pageSize=100`);
+  // teams this person keeps (or once chose every file of), and teams they were given a pass file for
+  const own = await list("name = 'team.json' and trashed = false", "id");
+  const passes = await list("properties has { key='boulton' and value='pass' } and trashed = false", "id,properties").catch(() => ({ files: [] }));
+  const made = await list("properties has { key='boulton' and value='mine' } and trashed = false", "id,properties").catch(() => ({ files: [] }));
+  const told = await invitedTeams().catch(() => []);
+  const who = (await drive.me()).user.emailAddress.toLowerCase();
+  const ids = [...new Set([...own.files.map((f) => f.id), ...[...passes.files, ...made.files].map((f) => f.properties?.team ?? "").filter(Boolean), ...told.map((t) => t.link.m)])];
+  const have = await held(), seen = new Set<string>(), out: { name: string; link: TeamLink }[] = [];
+  for (const id of ids) {
     try {
-      const m = await drive.read<Manifest>(f.id);
-      if (m.app !== "boulton" || have[m.ws] || seen.has(m.ws)) continue; // the newest copy of a team wins
+      const m = await drive.any<Manifest>(id);
+      if (m.app !== "boulton" || have[m.ws] || seen.has(m.ws) || m.slots[who] === undefined) continue; // the newest copy of a team wins
       seen.add(m.ws);
-      out.push({ name: m.name, link: { m: f.id, d: m.data, c: m.changes } });
+      out.push({ name: m.name, link: { m: id, d: m.data, c: m.changes } });
     } catch { /* not one of ours, or not readable: leave it */ }
   }
   return out;
@@ -373,7 +537,7 @@ export function fetchMyTeams(): Promise<number> {
         try { await joinTeam(f.link); done++; }
         catch (e) { console.error("fetch team", f.name, e); failed.push(`${f.name} (${e instanceof Error ? e.message : "failed"})`); }
       }
-      finding.note = failed.length ? `Couldn't fetch: ${failed.join("; ")}. Try again.` : found.length ? "" : "No other teams found in this Google Drive. If a teammate shared one with you, open the link they sent.";
+      finding.note = failed.length ? `Couldn't fetch: ${failed.join("; ")}. Try again.` : found.length ? "" : "No other teams found for this Google account. If a teammate added you to one, open the link Google emailed you.";
     } catch (e) {
       finding.note = e instanceof Error ? e.message : "Couldn't look in Google Drive.";
     } finally { finding.now = null; fetching = null; changed(); }
@@ -381,30 +545,47 @@ export function fetchMyTeams(): Promise<number> {
   })());
 }
 /** Pick the team's files (Google asks once), then load the team into this browser. Answers the team's id. */
-export async function joinTeam(link: { m: string; d: string; c: string[] }): Promise<string> {
+export function joinTeam(link: TeamLink): Promise<string> { return busy(() => joinTeam_(link)); }
+async function joinTeam_(link: TeamLink): Promise<string> {
   await prepared(); await connect();
-  const want = [link.m, link.d, ...link.c];
-  let m: Manifest;
-  try { m = await drive.read<Manifest>(link.m); } // already picked before (or it is the owner's own)
-  catch {
+  let m = await drive.any<Manifest>(link.m).catch(() => null);
+  if (!m) { // saved the older way and not chosen yet
+    if (!link.d || !link.c) throw new Error("This team is not ready to be joined by link yet. Ask the person who keeps it to open Boulton once, then try again.");
+    const want = [link.m, link.d, ...link.c];
     const got = await drive.pick(want);
-    if (got.length < want.length) throw new Error(`Please tick all ${want.length} files in Google's window, so Boulton may open them.`);
+    if (got.length < want.length) throw new Error(`Please select all ${want.length} files in Google's window, so Boulton may open them.`);
     m = await drive.read<Manifest>(link.m);
   }
   const who = (await drive.me()).user.emailAddress.toLowerCase();
   const slot = m.slots[who];
   if (slot === undefined) throw new Error(`${who} has not been added to this team yet. Ask ${m.owner} to add that address.`);
-  const base = await drive.read<{ people: Row[]; tables: Record<string, Row[]> }>(m.data);
+  const changes = [...m.changes];
+  if (!(await drive.mine(changes[slot]))) {
+    const own = m.open ? await ownFile(link.m, m.name) : null;
+    if (own) changes[slot] = own; // the team's keeper takes it up from the mailbox
+    else {
+      const got = await drive.pick([changes[slot]]);
+      if (!got.length) throw new Error("Please select the file in Google's window, so Boulton can save your changes.");
+    }
+  }
+  const base = await drive.any<{ people: Row[]; tables: Record<string, Row[]> }>(m.data);
   live = teams();
   await quietly(async (tx) => {
     await applyPeople(tx, base.people);
     for (const t of ORDER) await upsert(tx, t, base.tables[t] ?? []);
   });
-  const folder = (await drive.call<{ parents?: string[] }>(`${API}/files/${link.m}?fields=parents`)).parents?.[0] ?? "";
+  const folder = m.folder ?? (await drive.call<{ parents?: string[] }>(`${API}/files/${link.m}?fields=parents`).then((r) => r.parents?.[0], () => undefined)) ?? "";
   const all = teams();
-  all[m.ws] = { folder, manifest: link.m, data: m.data, changes: m.changes, me: slot, seen: {}, versions: {}, dirty: false };
+  all[m.ws] = { folder, manifest: link.m, data: m.data, changes, me: slot, seen: {}, versions: {}, dirty: false, open: !!m.open };
   keep(all);
   await syncNow();
+  // joining is saying yes: an invitation to this team waiting for this person is accepted
+  try {
+    const pg = await rawDb();
+    const inv = (await pg.query<{ id: string }>("select id from invites where workspace_id = $1 and lower(email) = $2", [m.ws, who])).rows;
+    for (const i of inv) await localFetch(`/api/invites/${i.id}/accept`, { method: "POST" });
+    if (inv.length) await syncNow();
+  } catch (e) { console.warn("sync: could not accept the invitation", e); }
   tell(m.ws, []);
   return m.ws;
 }
@@ -417,11 +598,11 @@ export const watch = (fn: () => void) => { watchers.add(fn); return () => { watc
 const changed = () => watchers.forEach((fn) => fn());
 
 let going: Promise<void> | null = null;
-export function syncNow(): Promise<void> { return (going ??= once().finally(() => { going = null; })); }
+export function syncNow(): Promise<void> { return (going ??= busy(once).finally(() => { going = null; })); }
 
 async function once(): Promise<void> {
   await prepared();
-  live = teams();
+  live = await held();
   const pg = await rawDb();
   await pg.transaction((tx) => collect(tx as unknown as Tx, live));
   keep({ ...teams(), ...live });
@@ -440,8 +621,26 @@ async function once(): Promise<void> {
   }
 }
 
+/** The version of each other person's changes file: by this person's own pass where Boulton may, else as link-shared files. */
+async function versionsOf(team: Team): Promise<Map<string, string>> {
+  const want = [...team.changes.filter((_, i) => i !== team.me), team.manifest];
+  const out = new Map<string, string>();
+  const take = (r: { files: { id: string; version: string }[] }) => { for (const f of r.files) out.set(f.id, f.version); };
+  if (team.folder) {
+    const q = `files?q=${encodeURIComponent(`'${team.folder}' in parents and trashed = false`)}&fields=files(id,version)&pageSize=100`;
+    try { take(await drive.call(`${API}/${q}`)); }
+    catch (e) { if (e instanceof DriveError && e.status === 401) throw e; }
+    if (want.some((id) => !out.has(id))) try { take(await drive.open(q)); } catch { /* the folder is not shared by link */ }
+  }
+  await Promise.all(want.filter((id) => !out.has(id)).map(async (id) => {
+    out.set(id, (await drive.open<{ version: string }>(`files/${id}?fields=version`)).version);
+  })).catch(() => { throw new Error("Could not read your teammates' changes in Google Drive."); });
+  return out;
+}
+
 async function syncTeam(ws: string, team: Team): Promise<void> {
   const pg = await rawDb();
+  await openUp(ws, team).catch((e) => console.warn("sync: could not share the team's files by link yet", e));
   // 1. my changes out, to the one file only I write
   if (team.dirty) {
     const mine = (await pg.query<{ entries: Entry[] }>("select entries from _sync_mine where ws = $1", [ws])).rows[0]?.entries ?? [];
@@ -451,16 +650,22 @@ async function syncTeam(ws: string, team: Team): Promise<void> {
     team.dirty = (await pg.query<{ n: number }>("select jsonb_array_length(entries) as n from _sync_mine where ws = $1", [ws])).rows[0]?.n !== mine.length;
   }
   // 2. everyone else's in: only files that changed since last time
-  const listed = await drive.call<{ files: { id: string; version: string }[] }>(
-    `${API}/files?q=${encodeURIComponent(`'${team.folder}' in parents and trashed = false`)}&fields=files(id,version)&pageSize=100`);
-  const version = new Map(listed.files.map((f) => [f.id, f.version]));
+  await mailRound(ws, team).catch((e) => console.warn("sync: mailbox", e));
+  const version = await versionsOf(team);
+  // the team's list of files changed (someone joined with a file of their own): follow it
+  const mv = version.get(team.manifest);
+  if (mv !== undefined && team.versions[team.manifest] !== mv) {
+    if (team.versions[team.manifest] !== undefined || team.me !== 0) follow(team, await drive.any<Manifest>(team.manifest));
+    team.versions[team.manifest] = mv;
+    if (team.changes.some((id, slot) => slot !== team.me && !version.has(id))) return; // new files: read on the next round
+  }
   const fresh: Entry[] = []; const people: Row[] = []; const marks: [number, number, string][] = [];
   for (let slot = 0; slot < team.changes.length; slot++) {
     const id = team.changes[slot];
     if (slot === team.me) continue;
     const v = version.get(id);
     if (v === undefined || team.versions[id] === v) continue;
-    const file = await drive.read<ChangesFile>(id);
+    const file = await drive.any<ChangesFile>(id);
     fresh.push(...file.entries.slice(team.seen[slot] ?? 0));
     people.push(...file.people);
     marks.push([slot, file.entries.length, v]);

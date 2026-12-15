@@ -5,7 +5,7 @@ import { useEffect, useState, useSyncExternalStore } from "react";
 import { Check, Copy } from "lucide-react";
 import { navigate } from "../api.ts";
 import { Button, Field, inputCls, Spinner, useAction } from "../ui.tsx";
-import { addPerson, connect, connected, fetchMyTeams, finding, joinTeams, peopleOn, readLink, sharedTeam, shareTeam, startOver, state, syncNow, watch } from "./sync.ts";
+import { addPerson, connect, connected, arrivedLink, fetchMyTeams, finding, forgetLink, invitedTeams, joinTeams, linkNames, mailOn, peopleOn, sharedTeam, shareTeam, startOver, state, syncNow, watch } from "./sync.ts";
 
 let tick = 0;
 const useSync = () => { useSyncExternalStore((fn) => watch(() => { tick++; fn(); }), () => tick); return state; };
@@ -52,7 +52,10 @@ export function DriveCard({ wsId, canAdmin }: { wsId: string; canAdmin: boolean 
                   <Button type="submit" busy={busy}>Share</Button>
                 </div>
               </Field>
-              <p className="text-xs text-ink-muted">They get the team's Drive folder and a link. Opening the link, Google asks them once to tick the team's files so Boulton may open them. Invite them to the team above as well, so they have a place in it.</p>
+              <p className="text-xs text-ink-muted">{mailOn()
+                ? "That is all you need to do. When they next sign in to Boulton with that Google account, the team is waiting for them: one press on Join and they are in. Google also emails them a link to it."
+                : "Google emails them a link. They open it, choose their Google account and select the one file with their name on it, and they are in. (Sign out and in again here, and the people you add after that will need no link and no file to select.)"}</p>
+              <p className="text-xs text-ink-muted">So that joining is this simple, the team's files in Google Drive can be read by anyone who has the team's link. Only the people listed here can change anything.</p>
             </form>
           )}
           <button type="button" className="mt-4 block text-xs text-ink-muted underline" onClick={() => {
@@ -76,24 +79,52 @@ export function DriveCard({ wsId, canAdmin }: { wsId: string; canAdmin: boolean 
 
 /** Where a teammate's link lands: one button, then Google's file chooser, then the team. */
 export function JoinPage({ onJoined }: { onJoined: () => Promise<void> }) {
-  const link = readLink(location.hash);
+  const link = arrivedLink();
   const { run, busy } = useAction();
   const [error, setError] = useState("");
+  const [names, setNames] = useState<string[]>([]);
+  const ids = link?.map((l) => l.m).join(",") ?? "";
+  useEffect(() => { if (link) void linkNames(link).then((n) => setNames(n.filter(Boolean))).catch(() => {}); }, [ids]);
   if (!link) return <div className="grid h-full place-items-center p-6 text-sm text-ink-muted">That link is not a Boulton team link. Ask for it again.</div>;
   return (
     <div className="grid h-full place-items-center p-6">
       <div className="w-full max-w-md rounded-xl border border-line bg-card p-5 text-center">
-        <h1 className="text-lg font-bold">Join {link.map((l) => l.n).join(", ")}</h1>
-        <p className="mt-2 text-sm text-ink-muted">Each team is kept in a shared Google Drive folder. Google will ask you to choose which files Boulton may open: tick all of them, once, and you are in.</p>
+        <h1 className="text-lg font-bold">Join {names.length ? names.join(", ") : link.length > 1 ? "your teams" : "the team"}</h1>
+        <p className="mt-2 text-sm text-ink-muted">{link.length > 1
+          ? `Google will show you ${link.length} files with your name on them, one for each team. Select them all and you are in.`
+          : "Google will show you one file with your name on it. Select it and you are in."} Boulton saves your changes to {link.length > 1 ? "those files" : "that file"}.</p>
         {busy ? <Spinner big label={link.length > 1 ? "Fetching the teams…" : "Fetching the team…"} className="mt-5" /> : (
           <Button className="mt-4" onClick={() => void run(async () => {
             setError("");
-            try { await joinTeams(link); await onJoined(); navigate("/"); }
+            try { await joinTeams(link); forgetLink(); await onJoined(); navigate("/"); }
             catch (e) { setError(e instanceof Error ? e.message : "That did not work."); }
           })}>Join with Google Drive</Button>
         )}
         {error && <p className="mt-3 text-sm text-danger">{error}</p>}
       </div>
+    </div>
+  );
+}
+
+/** Teams this person has been added to and has not joined in this browser yet: one press to join, nothing to select. */
+export function Invited({ onJoined }: { onJoined: () => Promise<void> }) {
+  const [found, setFound] = useState<Awaited<ReturnType<typeof invitedTeams>>>([]);
+  const { run, busy } = useAction();
+  const [error, setError] = useState("");
+  useEffect(() => { void invitedTeams().then(setFound).catch(() => {}); }, []);
+  if (!found.length) return null;
+  const names = found.map((f) => f.name || "a team");
+  return (
+    <div className="rounded-xl border border-accent/40 bg-card p-4">
+      <h2 className="text-sm font-semibold">You have been added to {names.length > 2 ? `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}` : names.join(" and ")}</h2>
+      <p className="mt-1 text-sm text-ink-muted">By {[...new Set(found.map((f) => f.owner))].join(", ")}. Google will ask which account to use, and that is all.</p>
+      {busy ? <Spinner label={found.length > 1 ? "Fetching the teams… keep this tab open" : "Fetching the team… keep this tab open"} className="mt-3 !justify-start" />
+        : <Button kind="primary" className="mt-3" onClick={() => void run(async () => {
+            setError("");
+            try { await joinTeams(found.map((f) => f.link)); setFound([]); await onJoined(); }
+            catch (e) { setError(e instanceof Error ? e.message : "That did not work."); await onJoined(); }
+          })}>Join</Button>}
+      {error && <p className="mt-2 text-sm text-danger">{error}</p>}
     </div>
   );
 }

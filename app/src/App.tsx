@@ -123,6 +123,7 @@ export default function App() {
 // Drive build only: where a teammate's link lands (src/local)
 const FindMore = import.meta.env.VITE_BOULTON_DRIVE ? lazy(() => import("./local/DriveTeam.tsx").then((m) => ({ default: m.FindMore }))) : null;
 const FindingBar = import.meta.env.VITE_BOULTON_DRIVE ? lazy(() => import("./local/DriveTeam.tsx").then((m) => ({ default: m.FindingBar }))) : null;
+const Invited = import.meta.env.VITE_BOULTON_DRIVE ? lazy(() => import("./local/DriveTeam.tsx").then((m) => ({ default: m.Invited }))) : null;
 const FindTeams = import.meta.env.VITE_BOULTON_DRIVE ? lazy(() => import("./local/DriveTeam.tsx").then((m) => ({ default: m.FindTeams }))) : null;
 const JoinPage = import.meta.env.VITE_BOULTON_DRIVE ? lazy(() => import("./local/DriveTeam.tsx").then((m) => ({ default: m.JoinPage }))) : null;
 
@@ -271,6 +272,11 @@ function Shell({ me, config, reloadMe, theme, setTheme, onSignedOut }: {
     return n;
   });
 
+  // undo / redo for the Boards and Favourites pages: moving, filing, starring and archiving
+  const past = useHistory(reloadWs);
+  const record = past.record;
+  // (every hook sits above this line: the welcome screen and the app must run the same ones, or the page goes blank when the first team arrives)
+
   if (!current) return <Welcome me={me} config={config} reloadMe={reloadMe} onSignOut={signOut} />;
 
   const boardMatch = path.match(/^\/b\/([^/]+)(?:\/i\/([^/]+)(\/updates)?)?/);
@@ -288,9 +294,6 @@ function Shell({ me, config, reloadMe, theme, setTheme, onSignedOut }: {
   /** folders and the order of boards belong to the whole team, so its owner and admins arrange them */
   const canArrange = current.role === "owner" || current.role === "admin";
 
-  // undo / redo for the Boards and Favourites pages: moving, filing, starring and archiving
-  const past = useHistory(reloadWs);
-  const record = past.record;
 
   /** Show the new order at once, tell the server, then re-read. */
   const arrange = async (next: WsDetail, call: () => Promise<unknown>, label: string) => {
@@ -474,6 +477,7 @@ function Shell({ me, config, reloadMe, theme, setTheme, onSignedOut }: {
           <div className="relative flex min-h-0 flex-1 flex-col">
           {FindingBar && <Suspense fallback={null}><FindingBar onFound={reloadMe} /></Suspense>}
           <PullRefresh onRefresh={refresh} className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden">
+            {Invited && page === "home" && <Suspense fallback={null}><div className="p-3 pb-0 empty:hidden"><Invited onJoined={reloadMe} /></div></Suspense>}
             {me.invites.length > 0 && page !== "board" && page !== "inbox" && <InviteBanner invites={me.invites} reloadMe={reloadMe} />}
             {page === "board" && boardMatch && (
               <BoardPage key={boardMatch[1]} boardId={boardMatch[1]} itemId={boardMatch[2] ?? null} itemView={boardMatch[3] ? "updates" : "details"} ws={ws} me={me.user} teams={me.workspaces} onTeam={adoptTeam} reloadWs={reloadWs} q={boardQ} newItemTop={me.prefs?.newItemTop ?? false} />
@@ -771,6 +775,7 @@ function Welcome({ me, config, reloadMe, onSignOut }: { me: Me; config: Config; 
       ) : (
         <p className="text-sm text-ink-muted">A team is where your boards and people live. Start one below — or ask a teammate to invite <b>{me.user.email}</b> and their invite will appear here.</p>
       )}
+      {Invited && <Suspense fallback={null}><Invited onJoined={reloadMe} /></Suspense>}
       {FindTeams && <Suspense fallback={null}><FindTeams onFound={reloadMe} /></Suspense>}
       <div className="rounded-xl border border-line bg-card"><NewTeam onCreated={() => void reloadMe()} /></div>
       {config.devLogin && (

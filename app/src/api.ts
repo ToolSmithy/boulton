@@ -9,19 +9,46 @@ export const LOCAL = !!import.meta.env.VITE_BOULTON_DRIVE;
 /** An address for a picture or file kept by the engine. With a server the
  *  /api path works as it is; in the Drive build the bytes are fetched from
  *  the engine and handed to the page as a local address. */
+/* Small pictures (team icons, thumbnails) are kept once fetched, so they
+   show at once the next time instead of flashing in. The address changes
+   when the picture does (?v=N), so a kept one is never stale. */
+const pictures = new Map<string, string>();
+const waiting = new Map<string, Promise<Blob | null>>();
+const KEEP_UNDER = 1_000_000;
+/** The picture's address, and whether the caller owns it (a big one is not kept, so each use makes and frees its own). */
+async function picture(path: string): Promise<{ url: string; mine: boolean } | null> {
+  let p = waiting.get(path);
+  if (!p) {
+    p = fetch(path).then((r) => (r.ok ? r.blob() : null)).catch(() => null).finally(() => { waiting.delete(path); });
+    waiting.set(path, p);
+  }
+  const b = await p;
+  if (!b) return null;
+  const kept = pictures.get(path);
+  if (kept) return { url: kept, mine: false };
+  const url = URL.createObjectURL(b);
+  if (b.size >= KEEP_UNDER) return { url, mine: true };
+  pictures.set(path, url);
+  return { url, mine: false };
+}
+function forgetPictures() { for (const u of pictures.values()) URL.revokeObjectURL(u); pictures.clear(); }
+
 export function useApiSrc(path: string | null | undefined): string | undefined {
-  const [src, setSrc] = useState<string | undefined>(LOCAL || !path ? undefined : path);
+  const local = LOCAL && !!path && path.startsWith("/api/");
+  const [src, setSrc] = useState<string | undefined>(!path ? undefined : local ? pictures.get(path) : path);
   useEffect(() => {
     if (!path) return setSrc(undefined);
-    if (!LOCAL || !path.startsWith("/api/")) return setSrc(path);
+    if (!local) return setSrc(path);
+    const kept = pictures.get(path);
+    if (kept) return setSrc(kept);
     let url = "", live = true;
-    void fetch(path).then((r) => (r.ok ? r.blob() : null)).then((b) => {
-      if (!b || !live) return;
-      url = URL.createObjectURL(b);
-      setSrc(url);
+    void picture(path).then((u) => {
+      if (!u) return;
+      if (u.mine) url = u.url;
+      if (live) setSrc(u.url); else if (url) URL.revokeObjectURL(url);
     });
     return () => { live = false; if (url) URL.revokeObjectURL(url); };
-  }, [path]);
+  }, [path, local]);
   return src;
 }
 
@@ -122,4 +149,4 @@ export const boardCache = {
   set(id: string, v: unknown) { boards.delete(id); boards.set(id, v); if (boards.size > BOARDS_KEPT) boards.delete(boards.keys().next().value as string); },
   drop: (id: string) => { boards.delete(id); },
 };
-export function forgetEverything() { teamCache.clear(); boards.clear(); }
+export function forgetEverything() { teamCache.clear(); boards.clear(); forgetPictures(); }

@@ -1,5 +1,23 @@
 # Boulton — changelog
 
+## V1.0.3 — 2026-12-16
+
+**New**
+- **Switch between Tool Smithy apps**: press the Boulton name, top left, to jump to another Tool Smithy app or to the Tool Smithy home page.
+- Test versions show a small ALPHA or BETA label beside the name.
+
+**Improvements**
+- **Open Boulton in as many tabs as you like**: the "Boulton is open in another tab" page is gone. Keep a tab per team if you wish; the tab you are using catches up in about a second when you switch to it, and a home-screen shortcut opens straight into the app. One sign-in to Google Drive now serves every tab. A tab that is not the one in use is dimmed and locked; click it and it clears as soon as it has caught up, so nothing can be changed on an out-of-date page.
+- **Joining a team is one press**: add a teammate's Google address on the Team page and that is all. When they next sign in, Boulton shows "You have been added to..." with a Join button: no link to open and no files to select. Adding someone also gives them their place on the team, so there is no separate invitation to send or accept.
+- Once someone has joined, "Find my teams in Google Drive" brings their teams to any other phone or browser.
+- To make this possible, a team's files in Google Drive can be read by anyone who holds the team's link (only people added to the team can change anything), and the Tool Smithy site notes which team, which email address and where that person's changes are saved. Nothing a team writes goes there.
+- Team pictures show at once when you open the teams list, instead of loading again each time.
+
+**Fixes**
+- The screen no longer goes blank when your first team arrives (from Google Drive, or a team you have just made): it opens straight away, with no refresh.
+- Team links survive being sent by message on a phone: they are short now, and a link opened before signing in is remembered.
+- "Find my teams in Google Drive" no longer answers "no other teams found" when this browser's copy had been emptied: teams whose data is missing here are fetched again.
+
 ## V1.0.1 — 2026-12-15
 
 **Fixes**

@@ -3,6 +3,7 @@
    its database is Postgres-in-the-browser, kept in this browser's own
    storage. There is no server and no network in this file. */
 import { noteOpen, refusal } from "./branch.ts";
+import { dropPass, takePass } from "./mailbox.ts";
 import { PGlite } from "../../../server/node_modules/@electric-sql/pglite/dist/index.js";
 import { createApp, listen, publish } from "../../../server/src/app.ts";
 import { migrate, wrapPglite, type Db } from "../../../server/src/db.ts";
@@ -33,25 +34,160 @@ function readGoogle(credential: string) {
 let pg: PGlite | null = null;
 let ticker: ReturnType<typeof setInterval> | undefined;
 
-let holding = false;
-/** Only ONE tab may run the database: two at once would each write over the other. Resolves once this tab holds it. */
-async function onlyTab(): Promise<void> {
-  if (holding || !("locks" in navigator)) return;
-  const name = `boulton-db:${STORE}`;
-  const got = await new Promise<boolean>((res) => {
-    void navigator.locks.request(name, { ifAvailable: true }, (lock) => {
-      res(!!lock);
-      return lock ? new Promise<void>(() => {}) : undefined; // held until this tab closes
-    });
-  });
-  if (got) { holding = true; return; }
-  document.body.innerHTML = `<div style="min-height:100vh;display:grid;place-items:center;font:16px/1.5 system-ui,sans-serif;background:#16181d;color:#eceef2;text-align:center;padding:1.5rem"><div style="max-width:24rem"><h1 style="font-size:1.3rem;margin:0 0 .5rem">Boulton is open in another tab</h1><p style="color:#a4a9b6;margin:0">Carry on there. This tab takes over by itself when the other one is closed.</p></div></div>`;
-  await navigator.locks.request(name, async () => { location.reload(); await new Promise<void>(() => {}); });
+// ---------- several tabs, one database ----------
+// Any number of tabs may be open. Only ONE at a time runs the database (two at
+// once would each write over the other): the tab being used. A tab that is
+// looked at or clicked asks for it; the tab that has it finishes what it is
+// doing, puts the database away and lets go. A tab that does not answer (the
+// phone froze it) has it taken off it, and starts afresh when it wakes.
+const ME = Math.random().toString(36).slice(2) + Date.now().toString(36);
+const LOCK = `boulton-db:${STORE}`;
+const LEADER = keyFor("boulton:leader");
+const LOCKS = "locks" in navigator;
+const chan = "BroadcastChannel" in window ? new BroadcastChannel(`boulton:tabs:${STORE}`) : null;
+let state: "asleep" | "asking" | "leading" | "dead" = "asleep";
+let term = 0;                       // which go at leading this is
+let letGo: (() => void) | null = null;
+let active = 0;                     // pieces of work using the database right now
+let idle: (() => void)[] = [];
+let waiters: (() => void)[] = [];   // work waiting for this tab to have the database
+let lastAck = 0;
+let first = true;
+const regained = new Set<() => void>();
+/** Called when this tab has the database back after another tab had it: what is on screen may be old. */
+export const onRegain = (fn: () => void) => { regained.add(fn); };
+const never = () => new Promise<never>(() => {});
+/** How this tab stands: "live" = it has the database and shows the latest; "away" = another tab has it;
+ *  "back" = taking it back and reading everything again. Only a "live" tab may be worked in. */
+export type Standing = "live" | "away" | "back";
+let standing: Standing = "live";
+const watchers = new Set<(s: Standing) => void>();
+export const onStanding = (fn: (s: Standing) => void) => { watchers.add(fn); fn(standing); };
+function stand(s: Standing): void { if (s !== standing) { standing = s; watchers.forEach((fn) => fn(s)); } }
+/** Resolves when no work has been under way for a moment (what was asked for on coming back has been read). */
+async function settled(): Promise<void> {
+  const until = Date.now() + 10_000;
+  let quiet = 0;
+  while (quiet < 5 && Date.now() < until && state === "leading") {
+    await new Promise((r) => setTimeout(r, 50));
+    quiet = active === 0 ? quiet + 1 : 0;
+  }
+}
+
+let up = false; // the database in this tab is open and ready
+/** Another tab took the database while this one could not answer. What this tab holds in memory is out of date and must never be written. */
+function die(): void {
+  if (state === "dead") return;
+  clearInterval(ticker);
+  if (up && active === 0) { // nothing under way: just drop it, and ask again when this tab is next used
+    pg = null; booting = null; letGo = null; up = false; state = "asleep";
+    stand("away");
+    return;
+  }
+  state = "dead";
+  location.reload();
+}
+const mineStill = () => !LOCKS || localStorage.getItem(LEADER) === ME;
+function start(): void {
+  const again = !first; first = false;
+  const who = localStorage.getItem(ACTOR);
+  if (again && who !== actor) { state = "dead"; location.reload(); return; } // signed in or out in another tab
+  actor = who;
+  up = false;
+  const mine = (booting = boot());
+  void mine.then(() => { if (booting === mine) up = true; }, () => {});
+  const go = () => { for (const w of waiters.splice(0)) w(); };
+  void booting.then(async () => {
+    go();
+    if (!again) return;
+    regained.forEach((fn) => fn());
+    await settled();
+    if (state === "leading") stand("live");
+  }, () => { go(); stand("live"); });
+}
+function lead(): void {
+  if (state !== "asleep") return;
+  if (!LOCKS) { state = "leading"; if (!first) stand("back"); start(); return; }
+  state = "asking";
+  if (!first) stand("back");
+  const began = Date.now(); lastAck = 0;
+  const stop = new AbortController();
+  let nag: ReturnType<typeof setInterval> | undefined;
+  const ask = (o: LockOptions) => {
+    let my = 0; // set once this request is given the database
+    navigator.locks.request(LOCK, o, () => mine((my = ++term))).catch(() => { if (my && state === "leading" && term === my) die(); });
+  };
+  const mine = (my: number) => {
+    clearInterval(nag);
+    localStorage.setItem(LEADER, ME);
+    state = "leading";
+    start();
+    return new Promise<void>((res) => { letGo = res; }).finally(() => { if (my === term) letGo = null; });
+  };
+  ask({ signal: stop.signal });
+  chan?.postMessage({ t: "want", from: ME });
+  nag = setInterval(() => {
+    if (state !== "asking") { clearInterval(nag); return; }
+    chan?.postMessage({ t: "want", from: ME });
+    if (Date.now() - Math.max(began, lastAck) > 4000) { // nobody answers: that tab is frozen
+      clearInterval(nag); stop.abort();
+      ask({ steal: true });
+    }
+  }, 600);
+}
+let handing = false;
+async function handOver(): Promise<void> {
+  if (handing) return;
+  handing = true;
+  try {
+    await booting?.catch(() => {});
+    while (active > 0) await new Promise<void>((r) => idle.push(r));
+    if (state !== "leading") return;
+    if (!mineStill()) { die(); return; }
+    state = "asleep"; up = false;
+    stand("away");
+    clearInterval(ticker);
+    await pg?.close().catch(() => {});
+    pg = null; booting = null;
+    letGo?.();
+  } finally { handing = false; }
+}
+if (chan) chan.onmessage = (e: MessageEvent<{ t: string; from?: string }>) => {
+  if (e.data.t === "ack") lastAck = Date.now();
+  else if (e.data.t === "want" && state === "leading") {
+    if (!mineStill()) { die(); return; }
+    chan.postMessage({ t: "ack" }); void handOver();
+  }
+};
+const inUse = () => document.visibilityState === "visible" && (first || document.hasFocus());
+const nudge = () => { if (state === "asleep" && document.visibilityState === "visible") lead(); };
+document.addEventListener("visibilitychange", nudge);
+window.addEventListener("focus", nudge);
+window.addEventListener("pointerdown", nudge, true);
+window.addEventListener("keydown", nudge, true);
+if (inUse()) lead();
+
+/** Resolves once this tab has the database. */
+function awake(): Promise<void> {
+  if (state === "dead") return never();
+  if (state === "leading") {
+    if (mineStill()) return Promise.resolve();
+    die();
+    if ((state as string) === "dead") return never();
+  }
+  if (state === "asleep" && inUse()) lead();
+  return new Promise<void>((r) => waiters.push(r));
+}
+/** Do a piece of work with the database: waits until this tab has it, and the database is not handed to another tab half-way through. */
+export async function busy<T>(fn: () => Promise<T>): Promise<T> {
+  await awake();
+  active++;
+  try { return await fn(); }
+  finally { if (--active === 0) for (const r of idle.splice(0)) r(); }
 }
 
 let again = false;
 async function boot(from?: Blob): Promise<Engine> {
-  await onlyTab();
   pg = new PGlite(`idb://${STORE}`, from ? { loadDataDir: from } : {});
   await pg.waitReady;
   const db = wrapPglite(pg as never);
@@ -80,11 +216,11 @@ async function boot(from?: Blob): Promise<Engine> {
   });
   // timed rules ("bring it back in 7 days") run while the app is open
   clearInterval(ticker);
-  ticker = setInterval(() => void app.tick().catch((e: unknown) => console.error("tick", e)), 60_000);
-  void app.tick().catch(() => {});
+  ticker = setInterval(() => void busy(() => app.tick()).catch((e: unknown) => console.error("tick", e)), 60_000);
+  void busy(() => app.tick()).catch(() => {});
   return { db, app };
 }
-export const engine = () => (booting ??= boot());
+export const engine = async (): Promise<Engine> => { await awake(); return booting!; };
 
 /** Everything this browser holds, as one file (what gets saved to Drive). */
 export async function takeCopy(): Promise<Blob> {
@@ -120,7 +256,8 @@ export async function wipe(): Promise<void> {
 }
 
 /** Answer one of the app's /api calls from the engine in this tab. */
-export async function localFetch(path: string, init: RequestInit = {}): Promise<Response> {
+export function localFetch(path: string, init: RequestInit = {}): Promise<Response> { return busy(() => answer(path, init)); }
+async function answer(path: string, init: RequestInit): Promise<Response> {
   const { db, app } = await engine();
   const route = path.split("?")[0];
   if (route === "/api/auth/google") {
@@ -138,8 +275,9 @@ export async function localFetch(path: string, init: RequestInit = {}): Promise<
     actor = (await db.query<{ id: string }>("select id from users where email = $1", [email]))[0]?.id ?? null;
     if (actor) localStorage.setItem(ACTOR, actor); else localStorage.removeItem(ACTOR);
     await db.query("delete from sessions");
+    if (b.credential) void takePass(b.credential); // lets teams reach this person without a link (mailbox.ts)
   }
-  if (route === "/api/auth/logout") { actor = null; localStorage.removeItem(ACTOR); }
+  if (route === "/api/auth/logout") { actor = null; localStorage.removeItem(ACTOR); dropPass(); }
   return res;
 }
 

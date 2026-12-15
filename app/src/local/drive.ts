@@ -106,6 +106,34 @@ export class Drive {
     return r.blob();
   }
   read<T = unknown>(id: string) { return this.call<T>(`${API}/files/${id}?alt=media`); }
+  /** With no sign-in at all: works only for what is shared as "anyone with the link". `path` is what follows /drive/v3/. */
+  async open<T = unknown>(path: string): Promise<T> {
+    const r = await fetch(`${API}/${path}${path.includes("?") ? "&" : "?"}key=${this.apiKey}`);
+    if (!r.ok) {
+      const j = await r.json().catch(() => null) as { error?: { message?: string } } | null;
+      throw new DriveError(r.status, j?.error?.message ?? r.statusText);
+    }
+    return (await r.json()) as T;
+  }
+  /** A file's contents: with this person's own pass when Boulton may open it for them, else as a link-shared file. */
+  async any<T = unknown>(id: string): Promise<T> {
+    if (this.token) {
+      try { return await this.read<T>(id); }
+      catch (e) { if (!(e instanceof DriveError) || (e.status !== 404 && e.status !== 403)) throw e; }
+    }
+    return this.open<T>(`files/${id}?alt=media`);
+  }
+  /** May this person's Boulton open (and so change) this file? */
+  async mine(id: string): Promise<boolean> {
+    try { await this.call(`${API}/files/${id}?fields=id`); return true; }
+    catch (e) { if (e instanceof DriveError && (e.status === 404 || e.status === 403)) return false; throw e; }
+  }
+  /** A new name and notes for a file (its id stays). */
+  label(id: string, name: string, properties: Record<string, string>) {
+    return this.call(`${API}/files/${id}`, {
+      method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ name, properties }),
+    });
+  }
   write(id: string, data: unknown) {
     return this.call(`${UP}/files/${id}?uploadType=media`, {
       method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify(data),
@@ -115,8 +143,10 @@ export class Drive {
     return this.call<{ files: { id: string; name: string }[] }>(
       `${API}/files?q=${encodeURIComponent(`'${parent}' in parents and trashed = false`)}&fields=files(id,name)`);
   }
-  share(id: string, email: string, role: "writer" | "reader" = "writer") {
-    return this.call(`${API}/files/${id}/permissions?sendNotificationEmail=false`, {
+  /** With `message`, Google emails the person that message along with its own "shared with you" note. */
+  share(id: string, email: string, role: "writer" | "reader" = "writer", message = "") {
+    const mail = message ? `sendNotificationEmail=true&emailMessage=${encodeURIComponent(message)}` : "sendNotificationEmail=false";
+    return this.call(`${API}/files/${id}/permissions?${mail}`, {
       method: "POST", headers: { "content-type": "application/json" },
       body: JSON.stringify({ type: "user", role, emailAddress: email }),
     });

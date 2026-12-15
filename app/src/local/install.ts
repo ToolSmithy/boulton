@@ -1,9 +1,11 @@
 /* Drive build: point the app's /api calls and its live stream at the
    engine in this tab. The rest of the app does not know the difference. */
-import { listen, localFetch, takeCopy, useCopy } from "./engine.ts";
+import { listen, localFetch, onRegain, onStanding, publish, takeCopy, useCopy } from "./engine.ts";
+import { showVeil } from "./Veil.tsx";
 import * as sync from "./sync.ts";
 import { rawDb } from "./engine.ts";
 const { startSync, syncNow } = sync;
+sync.arrivedLink(); // a team link is noted before sign-in can drop it from the address
 if (import.meta.env.DEV) Object.assign(window, { boultonSync: sync, boultonDb: rawDb });
 
 // development only: load or take a whole copy from the console
@@ -38,9 +40,20 @@ class LocalEvents {
   constructor(url: string) {
     const w = url.match(/^\/api\/workspaces\/([^/]+)\/events/)?.[1] ?? "";
     this.stop = listen(w, (e) => this.onmessage?.({ data: JSON.stringify(e) }));
+    this.w = w; open.add(this);
   }
-  close() { this.stop(); }
+  w: string;
+  close() { this.stop(); open.delete(this); }
 }
+const open = new Set<LocalEvents>();
+// Back in this tab after working in another one: what is on screen may be old, so read it all again.
+onRegain(() => {
+  const board = location.pathname.match(/^\/b\/([^/]+)/)?.[1];
+  for (const w of new Set([...open].map((x) => x.w))) {
+    for (const type of ["team", "boards", "inbox"]) publish(w, { type });
+    if (board) publish(w, { type: "board", boardId: board });
+  }
+});
 window.EventSource = function (url: string | URL, o?: EventSourceInit) {
   return String(url).startsWith("/api/") ? new LocalEvents(String(url)) : new RealEvents(url, o);
 } as unknown as typeof EventSource;
@@ -59,3 +72,6 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   }
   return res;
 }) as typeof window.fetch;
+
+// A tab that does not have the database (another tab is in charge), or is still catching up, is dimmed and cannot be worked in.
+onStanding(showVeil);

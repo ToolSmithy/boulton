@@ -10,11 +10,15 @@
      bottom left  Settings + Send feedback (foot of the sidebar)        */
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
-  Bell, CircleQuestionMark, Menu, MessageSquareWarning, Moon, Search,
-  Settings, Sun, UserRound, X, type LucideIcon,
+  Bell, ChevronDown, CircleQuestionMark, Menu, MessageSquareWarning, Moon,
+  Search, Settings, Sun, UserRound, X, type LucideIcon,
 } from "lucide-react";
+import {
+  FAMILY, HOME_LOGO, HOME_URL, addressOf, branchHere, branchOf,
+  type Branch,
+} from "./Apps";
 
-export const KIT_VERSION = 5;
+export const KIT_VERSION = 7;
 
 /** Where "Send feedback" goes in every app. */
 export const FEEDBACK_URL = "https://www.patreon.com/c/ToolSmithy";
@@ -57,15 +61,22 @@ export function BarButton({ title, onClick, active, badge, children }: {
  *  title treatment for the whole family. Fixed proportions: 36px
  *  mark, 15px name, 11px subtitle. In light mode the mark wears a
  *  hairline grey edge, so white parts of the art don't vanish into
- *  the white bar. */
-export function Lockup({ logo, name, subtitle, onClick, markOnly }: {
+ *  the white bar. A test version wears its ALPHA / BETA badge beside
+ *  the name (TSMR §3d); the badge reads the address by itself. */
+export function Lockup({ logo, name, subtitle, onClick, markOnly, chevron,
+  title }: {
   logo: string;
   name: string;
   subtitle: string;
   onClick?: () => void;
   /** phone-width bars: show just the mark */
   markOnly?: boolean;
+  /** a small arrow after the name: true = closed, "open" = open */
+  chevron?: boolean | "open";
+  /** hover words when it is a button */
+  title?: string;
 }) {
+  const branch = branchHere();
   const body = (
     <>
       <img src={logo} width={36} height={36} alt="" aria-hidden
@@ -74,9 +85,11 @@ export function Lockup({ logo, name, subtitle, onClick, markOnly }: {
           dark:[filter:none]" />
       {!markOnly && (
         <span className="min-w-0 text-left leading-none">
-          <span className="block whitespace-nowrap text-[15px]
-            font-extrabold uppercase tracking-[0.09em] text-ink">
+          <span className="flex items-center gap-1.5 whitespace-nowrap
+            text-[15px] font-extrabold uppercase tracking-[0.09em]
+            text-ink">
             {name}
+            <BranchBadge branch={branch} />
           </span>
           <span className="mt-1 block whitespace-nowrap text-[11px]
             font-medium text-ink-muted">
@@ -84,14 +97,142 @@ export function Lockup({ logo, name, subtitle, onClick, markOnly }: {
           </span>
         </span>
       )}
+      {markOnly && <BranchBadge branch={branch} />}
+      {chevron && (
+        <ChevronDown size={15} className={"-ml-1 shrink-0 text-ink-muted " +
+          "transition-transform " + (chevron === "open" ? "rotate-180" : "")} />
+      )}
     </>
   );
   const cls = "flex shrink-0 items-center gap-2.5 rounded-lg px-1 py-1";
   return onClick ? (
-    <button type="button" onClick={onClick} title={`About ${name}`}
-      className={cls + " cursor-pointer"}>{body}</button>
+    <button type="button" onClick={onClick} title={title ?? `About ${name}`}
+      className={cls + " cursor-pointer transition-colors " +
+        (chevron === "open" ? "bg-shell" : chevron ? "hover:bg-shell" : "")}>
+      {body}</button>
   ) : (
     <div className={cls}>{body}</div>
+  );
+}
+
+/** The small ALPHA / BETA label of a test version. Draws nothing for
+ *  the released version. */
+export function BranchBadge({ branch }: { branch: Branch }) {
+  if (branch === "public") return null;
+  return (
+    <span title={branch === "alpha"
+      ? "Alpha: work in progress, things may change or break"
+      : "Beta: an early version being tested before release"}
+      className={"rounded px-1 py-px text-[9px] font-extrabold uppercase " +
+        "leading-[13px] tracking-[0.08em] " +
+        (branch === "alpha"
+          ? "bg-warn/20 text-warn" : "bg-accent-soft text-accent-dark " +
+            "dark:text-accent")}>
+      {branch}
+    </span>
+  );
+}
+
+/** The title block as the way between the family's apps (TSMR §3d):
+ *  press it and the five apps drop down, with Tool Smithy's home page
+ *  at the foot. The app you are in is marked; pressing it does what
+ *  the logo always did (`onHere`: the app's own home or About).
+ *  Someone in a test version is taken to the other apps' test
+ *  versions where they exist. Apps not online yet open their place on
+ *  the home page. */
+export function AppSwitch({ logo, name, subtitle, onHere, markOnly,
+  onOpenUrl }: {
+  logo: string;
+  name: string;
+  subtitle: string;
+  onHere?: () => void;
+  markOnly?: boolean;
+  /** downloaded apps: open a link in the system browser */
+  onOpenUrl?: (url: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const box = useRef<HTMLDivElement>(null);
+  const branch = branchHere();
+  useEffect(() => {
+    if (!open) return;
+    const down = (e: PointerEvent) => {
+      if (!box.current?.contains(e.target as Node)) setOpen(false);
+    };
+    const key = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setOpen(false);
+    };
+    window.addEventListener("pointerdown", down);
+    window.addEventListener("keydown", key);
+    return () => {
+      window.removeEventListener("pointerdown", down);
+      window.removeEventListener("keydown", key);
+    };
+  }, [open]);
+  const go = (url: string) => {
+    setOpen(false);
+    if (onOpenUrl) onOpenUrl(url);
+    else window.location.assign(url);
+  };
+  const here = name.trim().toLowerCase();
+  const row = "flex w-full cursor-pointer items-center gap-3 rounded-lg " +
+    "px-2 py-2 text-left hover:bg-shell";
+  const words = (top: string, under: string) => (
+    <span className="min-w-0 flex-1 leading-none">
+      <span className="block text-[13px] font-extrabold uppercase
+        tracking-[0.09em] text-ink">{top}</span>
+      <span className="mt-1 block text-[11px] font-medium
+        text-ink-muted">{under}</span>
+    </span>
+  );
+  return (
+    <div ref={box} className="relative min-w-0">
+      <Lockup logo={logo} name={name} subtitle={subtitle}
+        markOnly={markOnly} chevron={open ? "open" : true}
+        title="Switch between Tool Smithy apps"
+        onClick={() => setOpen((v) => !v)} />
+      {open && (
+        <div role="menu" className="absolute left-0 top-12 z-50 w-[300px]
+          max-w-[calc(100vw-1rem)] rounded-xl border border-line bg-card
+          p-2 text-sm text-ink shadow-xl">
+          <div className="px-2 pb-1 pt-1 text-[11px] font-bold uppercase
+            tracking-wider text-ink-muted">Tool Smithy apps</div>
+          {FAMILY.map((a) => {
+            const mine = a.id === here;
+            const url = addressOf(a, branch);
+            const b = branchOf(a, branch);
+            return (
+              <button key={a.id} type="button" role="menuitem"
+                onClick={() => {
+                  if (mine) { setOpen(false); onHere?.(); }
+                  else go(url ?? `${HOME_URL}/#app-${a.id}`);
+                }}
+                className={row + (mine ? " bg-shell" : "")}>
+                <img src={a.logo} width={32} height={32} alt="" aria-hidden
+                  draggable={false} className="size-8 shrink-0
+                    [filter:drop-shadow(0_0_0.6px_rgb(0_0_0_/_0.55))]
+                    dark:[filter:none]" />
+                {words(a.name, a.subtitle)}
+                {mine ? (
+                  <span className="shrink-0 text-[11px] font-semibold
+                    text-ink-muted">You are here</span>
+                ) : url ? <BranchBadge branch={b} /> : (
+                  <span className="shrink-0 rounded-full bg-shell px-2
+                    py-0.5 text-[10px] font-semibold text-ink-muted">
+                    Coming soon</span>
+                )}
+              </button>
+            );
+          })}
+          <div className="my-1 border-t border-line" />
+          <button type="button" role="menuitem" onClick={() => go(HOME_URL)}
+            className={row}>
+            <img src={HOME_LOGO} width={32} height={32} alt="" aria-hidden
+              draggable={false} className="size-8 shrink-0" />
+            {words("Tool Smithy", "Home page: about the apps, and feedback")}
+          </button>
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -245,8 +386,10 @@ export function TopBar(p: {
   subtitle: string;
   /** hamburger — leave out on apps with no sidebar */
   onMenu?: () => void;
-  /** clicking the logo (About, or home) */
+  /** pressing this app's own row in the switcher (About, or home) */
   onLogo?: () => void;
+  /** downloaded apps: how the switcher opens a link (system browser) */
+  onOpenUrl?: (url: string) => void;
   /** the centred search; leave out where there is nothing to search */
   search?: ReactNode;
   /** app-specific controls, left of the fixed cluster */
@@ -272,8 +415,8 @@ export function TopBar(p: {
             <Menu size={20} />
           </BarButton>
         )}
-        <Lockup logo={p.logo} name={p.name} subtitle={p.subtitle}
-          onClick={p.onLogo} markOnly={p.markOnly} />
+        <AppSwitch logo={p.logo} name={p.name} subtitle={p.subtitle}
+          onHere={p.onLogo} markOnly={p.markOnly} onOpenUrl={p.onOpenUrl} />
       </div>
       <div className="min-w-0">{p.search}</div>
       <div className="flex min-w-0 items-center justify-end gap-1">

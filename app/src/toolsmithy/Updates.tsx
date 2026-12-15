@@ -210,7 +210,25 @@ function demoOffer(): UpdateOffer | null {
   };
 }
 
-export function UpdateDock({ app, version, changelog, update, onOpenUrl }: {
+/** True inside an installed (downloaded) app; false in a browser tab. */
+function installed(): boolean {
+  try {
+    return "__TAURI_INTERNALS__" in window || "__TAURI__" in window;
+  } catch { return false; }
+}
+
+type DockProps = Parameters<typeof Dock>[0];
+
+/** The dock belongs to the downloaded apps only. In a browser (an
+ *  online version, or a dev preview) it draws nothing: a web page
+ *  updates by reloading. The demo switch below still shows it, so the
+ *  states can be looked at in a preview. */
+export function UpdateDock(props: DockProps) {
+  const [show] = useState(() => installed() || demoOffer() !== null);
+  return show ? <Dock {...props} /> : null;
+}
+
+function Dock({ app, version, changelog, update, onOpenUrl }: {
   /** the app's name as shown to people, e.g. "Priestley" */
   app: string;
   /** the running version, e.g. "V1.5" */
