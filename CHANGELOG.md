@@ -1,5 +1,11 @@
 # Boulton — changelog
 
+## V1.0.1 — 2026-12-15
+
+**Fixes**
+- Fetching your teams on a new phone or browser no longer stops after the first one: a line at the top shows which team is arriving, and one team failing does not hold up the rest.
+- "Missing a team? Find my teams in Google Drive" is now in the teams list, so teams that did not arrive can be fetched at any time.
+
 ## V1.0 — 2026-12-15, first public version
 
 **What Boulton does**

@@ -357,6 +357,29 @@ export async function findTeams(): Promise<{ name: string; link: { m: string; d:
   }
   return out;
 }
+/** What "find my teams" is doing right now (null = nothing). Lives here, not in a screen, because the screen changes as soon as the first team arrives. */
+export const finding: { now: { name: string; n: number; of: number } | null; note: string } = { now: null, note: "" };
+let fetching: Promise<number> | null = null;
+/** Fetch every team of mine that this browser does not hold yet. One team failing does not stop the others. Answers how many arrived. */
+export function fetchMyTeams(): Promise<number> {
+  return (fetching ??= (async () => {
+    finding.note = ""; finding.now = { name: "", n: 0, of: 0 }; changed();
+    let done = 0; const failed: string[] = [];
+    try {
+      const found = await findTeams();
+      let n = 0;
+      for (const f of found) {
+        finding.now = { name: f.name, n: ++n, of: found.length }; changed();
+        try { await joinTeam(f.link); done++; }
+        catch (e) { console.error("fetch team", f.name, e); failed.push(`${f.name} (${e instanceof Error ? e.message : "failed"})`); }
+      }
+      finding.note = failed.length ? `Couldn't fetch: ${failed.join("; ")}. Try again.` : found.length ? "" : "No other teams found in this Google Drive. If a teammate shared one with you, open the link they sent.";
+    } catch (e) {
+      finding.note = e instanceof Error ? e.message : "Couldn't look in Google Drive.";
+    } finally { finding.now = null; fetching = null; changed(); }
+    return done;
+  })());
+}
 /** Pick the team's files (Google asks once), then load the team into this browser. Answers the team's id. */
 export async function joinTeam(link: { m: string; d: string; c: string[] }): Promise<string> {
   await prepared(); await connect();

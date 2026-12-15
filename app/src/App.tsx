@@ -121,6 +121,8 @@ export default function App() {
 }
 
 // Drive build only: where a teammate's link lands (src/local)
+const FindMore = import.meta.env.VITE_BOULTON_DRIVE ? lazy(() => import("./local/DriveTeam.tsx").then((m) => ({ default: m.FindMore }))) : null;
+const FindingBar = import.meta.env.VITE_BOULTON_DRIVE ? lazy(() => import("./local/DriveTeam.tsx").then((m) => ({ default: m.FindingBar }))) : null;
 const FindTeams = import.meta.env.VITE_BOULTON_DRIVE ? lazy(() => import("./local/DriveTeam.tsx").then((m) => ({ default: m.FindTeams }))) : null;
 const JoinPage = import.meta.env.VITE_BOULTON_DRIVE ? lazy(() => import("./local/DriveTeam.tsx").then((m) => ({ default: m.JoinPage }))) : null;
 
@@ -470,6 +472,7 @@ function Shell({ me, config, reloadMe, theme, setTheme, onSignedOut }: {
 
         <div className="flex min-w-0 flex-1 flex-col">
           <div className="relative flex min-h-0 flex-1 flex-col">
+          {FindingBar && <Suspense fallback={null}><FindingBar onFound={reloadMe} /></Suspense>}
           <PullRefresh onRefresh={refresh} className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden">
             {me.invites.length > 0 && page !== "board" && page !== "inbox" && <InviteBanner invites={me.invites} reloadMe={reloadMe} />}
             {page === "board" && boardMatch && (
@@ -547,6 +550,7 @@ function Shell({ me, config, reloadMe, theme, setTheme, onSignedOut }: {
           onPick={(id) => { setWsId(id); setMenu(null); navigate("/"); }}
           onSettings={(id) => { setWsId(id); setMenu(null); navigate("/team"); }}
           onOrder={async (ids) => { await api("PUT", "/api/me/teams", { ids }).catch(() => toast("That order didn't save.")); await reloadMe(); }}
+          onFound={reloadMe}
           onCreated={async (id) => { await reloadMe(); setWsId(id); setMenu(null); navigate("/"); }} />
       )}
       {menu === "account" && (
@@ -649,7 +653,8 @@ function WhatsNew({ update }: { update: { install: () => Promise<void> } | null 
 }
 
 /** The teams a person is on: switch, open one's settings, put them in order, or start a new one. */
-function TeamsSheet({ teams, currentId, onPick, onSettings, onOrder, onCreated, onClose, anchor }: {
+function TeamsSheet({ teams, currentId, onPick, onSettings, onOrder, onCreated, onFound, onClose, anchor }: {
+  /** more teams arrived from Google Drive */ onFound: () => Promise<void>;
   teams: Workspace[]; currentId: string; onClose: () => void;
   /** on a computer: the button it drops down from, instead of opening as a sheet */
   anchor?: DOMRect | null;
@@ -694,6 +699,7 @@ function TeamsSheet({ teams, currentId, onPick, onSettings, onOrder, onCreated, 
             ))}
           </div>
           <NewTeam onCreated={onCreated} compact />
+          {FindMore && <Suspense fallback={null}><FindMore onFound={onFound} /></Suspense>}
         </div>
       </Popover>
     );
@@ -725,6 +731,7 @@ function TeamsSheet({ teams, currentId, onPick, onSettings, onOrder, onCreated, 
           ))}
         </div>
         <NewTeam onCreated={onCreated} />
+        {FindMore && <Suspense fallback={null}><FindMore onFound={onFound} /></Suspense>}
       </div>
     </Sheet>
   );

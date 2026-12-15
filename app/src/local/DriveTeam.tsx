@@ -5,7 +5,7 @@ import { useEffect, useState, useSyncExternalStore } from "react";
 import { Check, Copy } from "lucide-react";
 import { navigate } from "../api.ts";
 import { Button, Field, inputCls, Spinner, useAction } from "../ui.tsx";
-import { addPerson, connect, connected, findTeams, joinTeam, joinTeams, peopleOn, readLink, sharedTeam, shareTeam, startOver, state, syncNow, watch } from "./sync.ts";
+import { addPerson, connect, connected, fetchMyTeams, finding, joinTeams, peopleOn, readLink, sharedTeam, shareTeam, startOver, state, syncNow, watch } from "./sync.ts";
 
 let tick = 0;
 const useSync = () => { useSyncExternalStore((fn) => watch(() => { tick++; fn(); }), () => tick); return state; };
@@ -100,24 +100,36 @@ export function JoinPage({ onJoined }: { onJoined: () => Promise<void> }) {
 
 /** On the welcome screen: bring back the teams this person already has in Google Drive (a new browser, a new phone, a new address). */
 export function FindTeams({ onFound }: { onFound: () => Promise<void> }) {
-  const { run, busy } = useAction();
-  const [note, setNote] = useState("");
-  const [doing, setDoing] = useState("");
+  useSync();
   return (
     <div className="rounded-xl border border-line bg-card p-4">
       <h2 className="text-sm font-semibold">Already use Boulton?</h2>
       <p className="mt-1 text-sm text-ink-muted">Your teams are kept in your Google Drive. Fetch them into this browser and carry on where you left off.</p>
-      {busy ? <Spinner label={doing || "Looking in Google Drive…"} className="mt-3 !justify-start" /> : (
-        <Button className="mt-3" onClick={() => void run(async () => {
-          setNote(""); setDoing("");
-          const found = await findTeams();
-          if (!found.length) { setNote("No teams found in this Google Drive. If a teammate shared one with you, open the link they sent."); return; }
-          let n = 0;
-          for (const f of found) { setDoing(`Fetching ${f.name} (${++n} of ${found.length})…`); await joinTeam(f.link); }
-          await onFound();
-        })}>Find my teams in Google Drive</Button>
-      )}
-      {note && <p className="mt-2 text-sm text-ink-muted">{note}</p>}
+      {finding.now ? <Spinner label={findingLabel()} className="mt-3 !justify-start" />
+        : <Button className="mt-3" onClick={() => void fetchMyTeams().then(onFound)}>Find my teams in Google Drive</Button>}
+      {finding.note && <p className="mt-2 text-sm text-ink-muted">{finding.note}</p>}
     </div>
   );
+}
+const findingLabel = () => !finding.now?.of ? "Looking in Google Drive…" : `Fetching ${finding.now.name} (${finding.now.n} of ${finding.now.of})… keep this tab open`;
+
+/** In the teams list: fetch teams this browser does not hold yet (a new phone, or a fetch that was cut short). */
+export function FindMore({ onFound }: { onFound: () => Promise<void> }) {
+  useSync();
+  return (
+    <div className="px-2 pb-1 pt-2 text-sm">
+      {finding.now ? <Spinner label={findingLabel()} className="!justify-start" />
+        : <button className="font-medium text-accent hover:underline" onClick={() => void fetchMyTeams().then(onFound)}>Missing a team? Find my teams in Google Drive</button>}
+      {finding.note && <p className="mt-1 text-ink-muted">{finding.note}</p>}
+    </div>
+  );
+}
+
+/** A line across the top of the app while teams are still arriving. */
+export function FindingBar({ onFound }: { onFound: () => Promise<void> }) {
+  useSync();
+  const n = finding.now?.n ?? 0;
+  useEffect(() => { if (n > 1) void onFound(); }, [n, onFound]); // each team shows up as soon as it has arrived
+  if (!finding.now) return null;
+  return <div className="border-b border-line bg-card px-3 py-1.5"><Spinner label={findingLabel()} className="!justify-start text-sm" /></div>;
 }
