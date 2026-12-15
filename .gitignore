@@ -1,0 +1,27 @@
+# build + deps
+node_modules/
+dist/
+*.local
+app/src-tauri/target/
+app/src-tauri/gen/
+
+# machine-local build config (paths outside the repo)
+app/src-tauri/.cargo/
+
+# private working material: plans, artwork sources, real data
+/_PLANS/
+/_REF/
+/backups/
+/release/
+/deploy/*.zip
+
+# built installers and local dev config
+*.exe
+*.sig
+latest.json
+.claude/
+
+# the Drive build (no server)
+dist-drive/
+release-drive/
+*.tsbuildinfo

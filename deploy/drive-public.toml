@@ -1,0 +1,12 @@
+# Boulton's Drive version at its PUBLIC address (Cloudflare Worker serving
+# only static files). Published by deploy/publish-drive.mjs, never by hand.
+# A ROUTE, not a custom domain: boulton.toolsmithy.app already has a DNS
+# record (the old tunnel to the NAS); the route answers before it is reached.
+name = "boulton-public"
+compatibility_date = "2026-12-01"
+workers_dev = false
+routes = [{ pattern = "boulton.toolsmithy.app/*", zone_name = "toolsmithy.app" }]
+
+[assets]
+directory = "../release-drive/public"
+not_found_handling = "single-page-application"

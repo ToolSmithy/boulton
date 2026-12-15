@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <!-- PLACEHOLDER logo: a struck coin with a B, for the Soho Mint -->
+  <circle cx="256" cy="256" r="256" fill="#b3541e"/>
+  <circle cx="256" cy="256" r="206" fill="none" stroke="#fff" stroke-width="14" stroke-dasharray="4 18" opacity=".75"/>
+  <path fill="#fff" d="M176 128h96c48 0 80 26 80 66 0 26-13 46-36 56 30 9 48 32 48 64 0 44-34 70-88 70H176V128zm52 44v60h40c22 0 34-11 34-30s-12-30-34-30h-40zm0 104v64h46c24 0 38-12 38-32s-14-32-38-32h-46z"/>
+</svg>

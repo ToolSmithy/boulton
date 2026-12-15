@@ -1,0 +1,10 @@
+# Boulton's Drive version, alpha test address (Cloudflare Worker serving
+# only static files). Published by deploy/publish-drive.py, never by hand.
+name = "boulton-alpha"
+compatibility_date = "2026-12-01"
+workers_dev = false
+routes = [{ pattern = "boulton-alpha.toolsmithy.app", custom_domain = true }]
+
+[assets]
+directory = "../release-drive/alpha"
+not_found_handling = "single-page-application"

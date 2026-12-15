@@ -1,0 +1,84 @@
+# Boulton on the NAS. Lives in /volume1/ToolSmithy/boulton next to:
+#   .env       settings and secrets (see env.example) — never leaves the NAS
+#   release/   the app itself (server source + built web app), kept in step with
+#              a synced folder by the NAS's cloud-sync task;
+#              publish with deploy/release.py — no NAS login needed
+#   runtime/   the server's working copy of the release and its libraries
+#   pgdata/    the database's files     backups/  nightly database dumps
+name: boulton
+
+services:
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: boulton
+      POSTGRES_DB: boulton
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set in .env}
+    volumes:
+      - ./pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U boulton -d boulton"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  server:
+    image: node:24-alpine
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    working_dir: /srv
+    # run.sh (inside the synced release) runs the server and returns when a
+    # newer release has arrived; this loop then starts the newer one.
+    command:
+      - sh
+      - -c
+      - |
+        while true; do
+          if [ -f /srv/release/run.sh ]; then sh /srv/release/run.sh; else echo "[release] nothing synced yet"; fi
+          sleep 2
+        done
+    environment:
+      PORT: "8787"
+      DATABASE_URL: postgres://boulton:${POSTGRES_PASSWORD}@db:5432/boulton
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      BOULTON_ALLOWED_EMAILS: ${BOULTON_ALLOWED_EMAILS:-}
+      RESEND_API_KEY: ${RESEND_API_KEY:-}
+      BOULTON_MAIL_FROM: ${BOULTON_MAIL_FROM:-}
+      BOULTON_PUBLIC_URL: ${BOULTON_PUBLIC_URL:-}
+    volumes:
+      - ./release:/srv/release:ro
+      - ./runtime:/srv/app
+
+  tunnel:
+    image: cloudflare/cloudflared:latest
+    restart: unless-stopped
+    depends_on:
+      - server
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${TUNNEL_TOKEN:?set in .env}
+
+  backup:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      PGPASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - ./backups:/backups
+    # One dump a night (and one at start-up); dumps older than 30 days are pruned.
+    entrypoint:
+      - sh
+      - -c
+      - |
+        while true; do
+          f=/backups/boulton-$$(date +%Y-%m-%d).sql.gz
+          pg_dump -h db -U boulton boulton | gzip > $$f.tmp && mv $$f.tmp $$f
+          find /backups -name 'boulton-*.sql.gz' -mtime +30 -delete
+          sleep 86400
+        done

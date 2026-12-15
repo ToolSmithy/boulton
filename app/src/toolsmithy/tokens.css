@@ -1,0 +1,46 @@
+/* ToolSmithy shared UI colours — KIT FILE, identical in every app.
+   Source of truth: `ToolSmithy Master Reference\kit\tokens.css`.
+   Never edit the copy inside an app; change it in the master kit and
+   run `python sync-kit.py` there (TSMR §3a).
+
+   An app's own index.css imports this right after tailwind and then
+   sets ONLY its accent family:
+     --color-brand        the logo's exact colour (decoration only)
+     --color-accent       the legible UI version (buttons, links)
+     --color-accent-dark  hover / text on light
+     --color-accent-soft  tinted background
+   plus anything private to that app (chart colours etc.). */
+/* `dark:` classes follow the app's own light/dark switch (the
+   `.dark` class), not the operating system's setting. */
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  /* surfaces */
+  --color-shell: #f3f4f7;      /* window background */
+  --color-card: #ffffff;       /* bars, panels, cards */
+  --color-line: #e5e7ee;       /* borders and dividers */
+  /* text */
+  --color-ink: #23262f;
+  --color-ink-muted: #7c8294;
+  /* meaning */
+  --color-ok: #2e9e63;
+  --color-warn: #e08a2e;
+  --color-danger: #e5484d;
+
+  --font-sans: "Segoe UI Variable Text", "Segoe UI", Roboto, system-ui,
+    sans-serif;
+}
+
+.dark {
+  --color-shell: #16181d;
+  --color-card: #1f222a;
+  --color-line: #30343f;
+  --color-ink: #e8eaf0;
+  --color-ink-muted: #9aa0b5;
+}
+
+/* The family loading spinner (kit Spinner.tsx): the logo's cog turns. */
+@keyframes ts-cog-spin { to { transform: rotate(360deg); } }
+.ts-cog-spin { animation: ts-cog-spin 2.2s linear infinite; will-change: transform; }
+/* people who ask for less motion still need to see that work is going on */
+@media (prefers-reduced-motion: reduce) { .ts-cog-spin { animation-duration: 9s; } }
